@@ -455,6 +455,42 @@ static void VirtualQuery_(CPU *c)                       /* MEMORY_BASIC_INFORMAT
     RET(48);
 }
 
+/* ------------------------------------------------------------------ lock wait diagnostics
+ * Only the contended (slow) paths are timed, and only with the performance log. Kinds:
+ * 0 = critical section, 1 = SRW shared, 2 = SRW exclusive. */
+extern volatile int g_w64_prof_enabled;
+#define LK_KINDS 3
+static _Atomic uint64_t g_lk_n[LK_KINDS], g_lk_slept[LK_KINDS], g_lk_ns[LK_KINDS], g_lk_max_ns[LK_KINDS];
+static __thread uint64_t t_lk_ns;               /* this thread's total wait */
+static inline uint64_t lk_start(void) { return g_w64_prof_enabled ? w64_now_ns() : 0; }
+static void lk_done(int kind, uint64_t t0, int slept)
+{
+    if (!t0) return;
+    uint64_t ns = w64_now_ns() - t0;
+    t_lk_ns += ns;
+    atomic_fetch_add_explicit(&g_lk_n[kind], 1, memory_order_relaxed);
+    if (slept) atomic_fetch_add_explicit(&g_lk_slept[kind], 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_lk_ns[kind], ns, memory_order_relaxed);
+    uint64_t max = atomic_load_explicit(&g_lk_max_ns[kind], memory_order_relaxed);
+    while (ns > max && !atomic_compare_exchange_weak_explicit(
+               &g_lk_max_ns[kind], &max, ns, memory_order_relaxed, memory_order_relaxed)) { }
+}
+/* out[kind] = { waits, waits that reached futex, total ns, max ns } since the previous call;
+ * returns the calling thread's own wait in ns over the same span. */
+uint64_t w64_lock_perf(uint64_t out[LK_KINDS][4])
+{
+    static __thread uint64_t last;
+    for (int k = 0; k < LK_KINDS; k++) {
+        out[k][0] = atomic_exchange_explicit(&g_lk_n[k], 0, memory_order_relaxed);
+        out[k][1] = atomic_exchange_explicit(&g_lk_slept[k], 0, memory_order_relaxed);
+        out[k][2] = atomic_exchange_explicit(&g_lk_ns[k], 0, memory_order_relaxed);
+        out[k][3] = atomic_exchange_explicit(&g_lk_max_ns[k], 0, memory_order_relaxed);
+    }
+    uint64_t mine = t_lk_ns - last;
+    last = t_lk_ns;
+    return mine;
+}
+
 /* ------------------------------------------------------------------ critical sections */
 /* Lock-free 3-state atomic + Linux futex recursive CRITICAL_SECTION (Ulrich Drepper protocol:
  * 0 = unlocked, 1 = locked uncontended, 2 = locked with waiters). Uncontended Enter/Leave costs
@@ -493,6 +529,7 @@ static inline void cs_enter(cs_lock_t *m, uint64_t me)
         m->rec = 1;
         return;
     }
+    uint64_t t0 = lk_start();
     for (int spin = 0; spin < 64; spin++) {
         if (atomic_load_explicit(&m->state, memory_order_relaxed) == 0) {
             zero = 0;
@@ -500,6 +537,7 @@ static inline void cs_enter(cs_lock_t *m, uint64_t me)
                     &m->state, &zero, 1, memory_order_acquire, memory_order_relaxed)) {
                 atomic_store_explicit(&m->owner, me, memory_order_relaxed);
                 m->rec = 1;
+                lk_done(0, t0, 0);
                 return;
             }
         }
@@ -508,12 +546,15 @@ static inline void cs_enter(cs_lock_t *m, uint64_t me)
 #endif
     }
     uint32_t prev = atomic_exchange_explicit(&m->state, 2, memory_order_acquire);
+    int slept = 0;
     while (prev != 0) {
+        slept = 1;
         syscall(SYS_futex, (uint32_t *)&m->state, FUTEX_WAIT_PRIVATE, 2, NULL, NULL, 0);
         prev = atomic_exchange_explicit(&m->state, 2, memory_order_acquire);
     }
     atomic_store_explicit(&m->owner, me, memory_order_relaxed);
     m->rec = 1;
+    lk_done(0, t0, slept);
 }
 static inline int cs_tryenter(cs_lock_t *m, uint64_t me)
 {
@@ -634,12 +675,15 @@ static void srw_lock_x(srw_t *s)
     if (__builtin_expect(atomic_compare_exchange_strong_explicit(
             &s->state, &z, SRW_WRITER, memory_order_acquire, memory_order_relaxed), 1))
         return;
+    uint64_t t0 = lk_start();
+    int slept = 0;
     atomic_fetch_add_explicit(&s->wwait, 1, memory_order_relaxed);
     for (int spin = 0; spin < 64; spin++) {
         z = 0;
         if (atomic_compare_exchange_weak_explicit(
                 &s->state, &z, SRW_WRITER, memory_order_acquire, memory_order_relaxed)) {
             atomic_fetch_sub_explicit(&s->wwait, 1, memory_order_relaxed);
+            lk_done(2, t0, 0);
             return;
         }
 #if defined(__aarch64__)
@@ -654,10 +698,12 @@ static void srw_lock_x(srw_t *s)
                     &s->state, &cur, SRW_WRITER, memory_order_acquire, memory_order_relaxed)) {
                 atomic_fetch_sub_explicit(&s->waiters, 1, memory_order_relaxed);
                 atomic_fetch_sub_explicit(&s->wwait, 1, memory_order_relaxed);
+                lk_done(2, t0, slept);
                 return;
             }
             continue;
         }
+        slept = 1;
         syscall(SYS_futex, (uint32_t *)&s->state, FUTEX_WAIT_PRIVATE, cur, NULL, NULL, 0);
     }
 }
@@ -670,12 +716,16 @@ static void srw_lock_s(srw_t *s)
                 &s->state, &cur, cur + 1, memory_order_acquire, memory_order_relaxed), 1))
             return;
     }
+    uint64_t t0 = lk_start();
+    int slept = 0;
     for (int spin = 0; spin < 64; spin++) {
         cur = atomic_load_explicit(&s->state, memory_order_relaxed);
         if ((cur & SRW_WRITER) == 0 && atomic_load_explicit(&s->wwait, memory_order_relaxed) == 0) {
             if (atomic_compare_exchange_weak_explicit(
-                    &s->state, &cur, cur + 1, memory_order_acquire, memory_order_relaxed))
+                    &s->state, &cur, cur + 1, memory_order_acquire, memory_order_relaxed)) {
+                lk_done(1, t0, 0);
                 return;
+            }
             continue;
         }
 #if defined(__aarch64__)
@@ -690,16 +740,19 @@ static void srw_lock_s(srw_t *s)
                 if (atomic_compare_exchange_weak_explicit(
                         &s->state, &cur, cur + 1, memory_order_acquire, memory_order_relaxed)) {
                     atomic_fetch_sub_explicit(&s->waiters, 1, memory_order_relaxed);
+                    lk_done(1, t0, slept);
                     return;
                 }
                 continue;
             }
             /* Writer waiting while state==0: yield instead of FUTEX_WAIT(&state, 0) to avoid ABA. */
             if (cur == 0) {
+                slept = 1;                  /* gave up the core */
                 sched_yield();
                 continue;
             }
         }
+        slept = 1;
         syscall(SYS_futex, (uint32_t *)&s->state, FUTEX_WAIT_PRIVATE, cur, NULL, NULL, 0);
     }
 }

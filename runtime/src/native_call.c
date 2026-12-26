@@ -17,6 +17,8 @@
 #include <dlfcn.h>
 #include <link.h>
 #include <pthread.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #ifdef __ANDROID__
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -369,6 +371,51 @@ int w64_native_call_fast_r(uint64_t *r, uint8_t (*xmm)[16], uint64_t fn)
     return 0;
 }
 
+/* ---- per-150-frame diagnostics (performance log only) ----
+ * Counted on the presenting thread, like the [stutter] and [present] windows. */
+int w64_present_ltid;                                   /* Linux TID that calls Present */
+extern uint64_t w64_lock_perf(uint64_t out[3][4]);
+
+static void w64_perf_frame(void)
+{
+    static uint64_t frames, t0;
+    if (!frames) {                                      /* drop what loading accumulated */
+        uint64_t lk[3][4], j[6];
+        w64_present_ltid = (int)syscall(SYS_gettid);
+        w64_lock_perf(lk);
+#ifdef W64_LAZY_JIT
+        { extern void w64_jit_perf(uint64_t *out); w64_jit_perf(j); }
+#endif
+        (void)j;
+        t0 = w64_now_ns();
+    }
+    if (++frames % 150 != 1 || frames == 1) return;
+    w64_present_ltid = (int)syscall(SYS_gettid);
+    uint64_t now = w64_now_ns(), win_ms = (now - t0) / 1000000ull, lk[3][4];
+    t0 = now;
+#ifdef W64_LAZY_JIT
+    {
+        extern void w64_jit_perf(uint64_t *out);
+        uint64_t j[6];
+        w64_jit_perf(j);
+        w64_log("[jit-perf] frames=150 window_ms=%llu compiled=%llu translate_ms=%.2f translate_avg_ms=%.3f translate_max_ms=%.3f lock_waits=%llu lock_wait_ms=%.2f lock_wait_max_ms=%.3f",
+                (unsigned long long)win_ms, (unsigned long long)j[0], j[1] / 1000.0,
+                j[0] ? j[1] / 1000.0 / (double)j[0] : 0.0, j[2] / 1000.0,
+                (unsigned long long)j[3], j[4] / 1000.0, j[5] / 1000.0);
+    }
+#endif
+    uint64_t mine = w64_lock_perf(lk);
+    static const char *const kind[3] = { "cs", "srw_s", "srw_x" };
+    char buf[512];
+    size_t o = 0;
+    for (int k = 0; k < 3; k++)
+        o += (size_t)snprintf(buf + o, sizeof buf - o, " %s_waits=%llu %s_slept=%llu %s_ms=%.2f %s_max_ms=%.3f",
+                              kind[k], (unsigned long long)lk[k][0], kind[k], (unsigned long long)lk[k][1],
+                              kind[k], lk[k][2] / 1e6, kind[k], lk[k][3] / 1e6);
+    w64_log("[lock-perf] frames=150 window_ms=%llu present_thread_wait_ms=%.2f%s",
+            (unsigned long long)win_ms, mine / 1e6, buf);
+}
+
 void w64_native_call(CPU *c, uint64_t fn)
 {
     if (__builtin_expect(g_w64_prof_enabled, 0))
@@ -401,6 +448,8 @@ void w64_native_call(CPU *c, uint64_t fn)
     case NK_PRESENT:
     case NK_PRESENT1:
         c->rax = (uint64_t)(uint32_t)hp_native_present(kind, AP(0), fn, AU(1), AU(2), AP(3));
+        if (__builtin_expect(g_w64_prof_enabled, 0) && !(AU(2) & 1))     /* 1 = DXGI_PRESENT_TEST */
+            w64_perf_frame();
         break;
     case NK_CREATE_SC:          /* (this, device, DXGI_SWAP_CHAIN_DESC*, out) */
         w64_log("[dxgi] CreateSwapChain %ux%u fmt %u, %u buffers, effect %u, flags %#x, windowed %u, hwnd %#llx",
