@@ -39,15 +39,32 @@ Building the Android APK fetches and links the following open-source third-party
 - **License**: MIT / Public Domain (Unlicense)
 - **Usage**: Optional runtime utility headers.
 
+## DXVK 2.6.9 (GPLALL fork)
+- **Project**: <https://github.com/Digger1955/dxvk-gplall>, branch `GPLALL-master-2.6.9` (upstream <https://github.com/doitsujin/dxvk>)
+- **License**: zlib/libpng License
+- **Usage**: Second Direct3D 11 backend (`libhp_dxvk_269.so`). The sources are patched at build time by `gfx/dxvk/prepare_269.py`; the 1.9.2b sources are patched by `gfx/dxvk/prepare.py`. The zlib license requires altered versions to be marked as such.
+
+## MinGW-w64 DirectX headers
+- **Project**: <https://github.com/Joshua-Ashton/mingw-directx-headers> (from MinGW-w64)
+- **License**: GNU LGPL 2.1 or later for the DirectX headers
+- **Usage**: Build-time headers of DXVK (interface and data structure declarations).
+
+## Vulkan-Headers and SPIRV-Headers
+- **Projects**: <https://github.com/KhronosGroup/Vulkan-Headers>, <https://github.com/KhronosGroup/SPIRV-Headers>
+- **License**: Apache-2.0 or MIT (Vulkan-Headers); MIT-style Khronos license (SPIRV-Headers)
+- **Usage**: Build-time headers, also the copies under `gfx/dxvk/include/`.
+
+## `liblinkernsbypass`
+- **Project**: <https://github.com/bylaws/liblinkernsbypass>
+- **License**: BSD-2-Clause License
+- **Usage**: Submodule of `libadrenotools`.
+
+## SDL Android Java sources and Gradle wrapper
+- `android/app/src/main/java/org/libsdl/` comes from SDL (zlib License).
+- `android/gradlew` and the wrapper come from Gradle (Apache-2.0).
+
+## Other Rust crates
+`jit/Cargo.lock` pins further transitive dependencies. Their licenses have not been listed one by one here.
+
 ## Game Trademarks & Copyright
 All third-party engine and title trademarks belong to their respective owners. This is an independent, unofficial open-source compatibility project and is not affiliated with or endorsed by the original rights holders You must own a legal PC copy of the game (Steam DX11 non-RT branch) to supply the game files.
-
-## LSFG frame-generation engine (GPL-3.0)
-- **Where**: `gfx/framegen/lsfg/`, built into the separate library `libhp_lsfg.so` and opened with `dlopen` only when frame generation is switched on.
-- **Origin**: copied from Machlator (<https://github.com/K1rAQu/Machlator>, `runtime/third_party/lsfg`), which took it from Bannerlator (<https://github.com/The412Banner/bannerlator>), ported from WinNative; the port is credited to Camille LaVey / the Eden Emulator Project and follows lsfg-vk.
-- **License**: GNU General Public License, version 3 (`gfx/framegen/lsfg/LICENSE`). An APK that contains this library is distributed under the GPL-3.0 as a whole.
-- The Lossless Scaling shaders are **not** included; they are read from the user's own `Lossless.dll`.
-
-## DXVK DXBC to SPIR-V translator
-- **Where**: `gfx/framegen/dxbc/` (part of `libhp_lsfg.so`), from DXVK, via Machlator.
-- **License**: zlib License (`gfx/framegen/dxbc/LICENSE.md`).
