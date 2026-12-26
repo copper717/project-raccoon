@@ -9,6 +9,8 @@
 #include <stdatomic.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <dirent.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __ANDROID__
@@ -355,7 +357,7 @@ const char *w64_hostfn_name(uint64_t va)
 
 static __thread uint64_t t_cur_slot;
 /* thread registry for the watchdog (W64_WATCH=<seconds>) */
-typedef struct { CPU *c; uint8_t *teb; volatile int64_t slot; uint64_t tid; volatile int suspend, parked; } treg_t;
+typedef struct { CPU *c; uint8_t *teb; volatile int64_t slot; uint64_t tid; volatile int suspend, parked; int ltid; } treg_t;
 static treg_t g_threads[256];
 static int g_nthreads, g_live_threads;
 static __thread treg_t *t_reg;
@@ -645,7 +647,7 @@ void w64_thread_attach(CPU *c)
     t_reg = NULL;
     for (int i = 0; i < g_nthreads && !t_reg; i++) if (!g_threads[i].c) t_reg = &g_threads[i];   /* entry of an exited thread */
     if (!t_reg && g_nthreads < 256) t_reg = &g_threads[g_nthreads++];
-    if (t_reg) { t_reg->c = c; t_reg->teb = teb; t_reg->slot = -1; t_reg->tid = tid; }
+    if (t_reg) { t_reg->c = c; t_reg->teb = teb; t_reg->slot = -1; t_reg->tid = tid; t_reg->ltid = (int)syscall(SYS_gettid); }
     g_live_threads++;
     pthread_mutex_unlock(&g_slot_mu);
 }
@@ -906,6 +908,99 @@ static void log_sys_snapshot(uint64_t *jit_out, uint64_t *com_out)
             (unsigned long long)com_n, extra);
 }
 
+/* ---- per-thread CPU time (performance log only), every 5 s ----
+ * Source: /proc/self/task/<tid>/schedstat (ns on a core, ns runnable but waiting for one), else
+ * utime+stime from stat (10 ms steps). Lists threads that used at least 2 % of the window, plus the
+ * guest main thread and the presenting thread. Names are the kernel's; roles are never guessed. */
+#define TS_N 512
+typedef struct { int tid; uint64_t run_ns, wait_ns; unsigned seen; } ts_ent_t;
+
+static int read_small(const char *path, char *buf, size_t n)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t r = read(fd, buf, n - 1);
+    close(fd);
+    if (r <= 0) return -1;
+    buf[r] = 0;
+    return (int)r;
+}
+
+static void *thread_sampler(void *arg)
+{
+    (void)arg;
+    extern int w64_present_ltid;
+    static ts_ent_t tab[TS_N];
+    const long hz = sysconf(_SC_CLK_TCK);
+    unsigned round = 0;
+    uint64_t last = w64_now_ns();
+    for (;; usleep(5000000)) {
+        DIR *d = opendir("/proc/self/task");
+        if (!d) continue;
+        round++;
+        uint64_t now = w64_now_ns(), win = now - last, total_ns = 0;
+        last = now;
+        int threads = 0, shown = 0, exact = 0;
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            int tid = atoi(e->d_name);
+            if (tid <= 0) continue;
+            char path[64], buf[768], name[32] = "?";
+            snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
+            if (read_small(path, buf, sizeof buf) < 0) continue;
+            char *p = strrchr(buf, ')');                /* fields after the name start at 3 */
+            unsigned long long ut = 0, st = 0;
+            int core = -1, field = 2;
+            char *save = NULL;
+            for (char *f = p ? strtok_r(p + 1, " ", &save) : NULL; f; f = strtok_r(NULL, " ", &save)) {
+                field++;
+                if (field == 14) ut = strtoull(f, NULL, 10);
+                else if (field == 15) st = strtoull(f, NULL, 10);
+                else if (field == 39) { core = atoi(f); break; }
+            }
+            uint64_t run = (ut + st) * (1000000000ull / (uint64_t)(hz > 0 ? hz : 100)), wait = 0;
+            snprintf(path, sizeof path, "/proc/self/task/%d/schedstat", tid);
+            unsigned long long a = 0, b = 0;
+            if (read_small(path, buf, sizeof buf) > 0 && sscanf(buf, "%llu %llu", &a, &b) == 2 && a) {
+                run = a; wait = b; exact = 1;
+            }
+            threads++;
+            ts_ent_t *t = NULL;
+            for (int i = 0; i < TS_N && !t; i++) if (tab[i].tid == tid) t = &tab[i];
+            int fresh = !t;                             /* new: its whole time is from this window */
+            for (int i = 0; i < TS_N && !t; i++) if (!tab[i].tid || tab[i].seen + 1 < round) t = &tab[i];
+            if (!t) continue;
+            uint64_t dr = fresh ? run : run - t->run_ns, dw = fresh ? wait : wait - t->wait_ns;
+            t->tid = tid; t->run_ns = run; t->wait_ns = wait; t->seen = round;
+            if (round == 1) continue;                   /* baseline */
+            total_ns += dr;
+            int idx = -1;
+            uint64_t gtid = 0;
+            pthread_mutex_lock(&g_slot_mu);
+            for (int i = 0; i < g_nthreads; i++)
+                if (g_threads[i].c && g_threads[i].ltid == tid) { idx = i; gtid = g_threads[i].tid; break; }
+            pthread_mutex_unlock(&g_slot_mu);
+            int main_thr = idx == 0, pres = tid == w64_present_ltid;
+            if (dr * 50 < win && !main_thr && !pres) continue;
+            snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
+            if (read_small(path, name, sizeof name) > 0)
+                for (char *q = name; *q; q++) if (*q == ' ' || *q == '\n') *q = q[1] ? '_' : 0;
+            char guest[48] = "idx=- gtid=-";
+            if (idx >= 0) snprintf(guest, sizeof guest, "idx=%d gtid=%#llx", idx, (unsigned long long)gtid);
+            w64_log("[thr] tid=%d %s name=%s cpu_ms=%.0f cpu_pct=%.0f runq_wait_ms=%.0f core=%d main=%d present=%d",
+                    tid, guest, name, dr / 1e6, 100.0 * (double)dr / (double)(win ? win : 1), dw / 1e6,
+                    core, main_thr, pres);
+            shown++;
+        }
+        closedir(d);
+        if (round > 1)
+            w64_log("[thr-sum] window_ms=%llu threads=%d shown=%d total_cpu_ms=%.0f src=%s",
+                    (unsigned long long)(win / 1000000ull), threads, shown, total_ns / 1e6,
+                    exact ? "schedstat" : "stat");
+    }
+    return NULL;
+}
+
 static void *profiler(void *arg)
 {
     /* Lightweight 250 Hz sampling profiler (dumps every 30 s): top ACTIVE guest functions &
@@ -1015,7 +1110,8 @@ static void *profiler(void *arg)
 
 int w64_run_entry(void)
 {
-    if (getenv("W64_PROF") && atoi(getenv("W64_PROF")) != 0) { g_w64_prof_enabled = 1; pthread_t th; pthread_create(&th, NULL, profiler, NULL); }
+    if (getenv("W64_PROF") && atoi(getenv("W64_PROF")) != 0) { g_w64_prof_enabled = 1; pthread_t th; pthread_create(&th, NULL, profiler, NULL);
+        pthread_create(&th, NULL, thread_sampler, NULL); }
     if (getenv("W64_WATCH")) { pthread_t th; pthread_create(&th, NULL, watchdog, (void *)(intptr_t)atoi(getenv("W64_WATCH"))); }
     CPU *c = calloc(1, sizeof(CPU));
     w64_thread_attach(c);
