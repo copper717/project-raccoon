@@ -16,7 +16,33 @@ use crate::cpu::*;
 use crate::decoder::MappedPe;
 use core::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock, TryLockError};
+use std::time::Instant;
+
+/// Diagnostic counters, live only with the performance log (W64_PROF=1). Each read by
+/// `w64_jit_perf` resets them, so the values describe one reporting window.
+struct JitPerf {
+    compiled: AtomicU64,
+    compile_us: AtomicU64,
+    compile_max_us: AtomicU64,
+    waits: AtomicU64,
+    wait_us: AtomicU64,
+    wait_max_us: AtomicU64,
+}
+
+static PERF: JitPerf = JitPerf {
+    compiled: AtomicU64::new(0),
+    compile_us: AtomicU64::new(0),
+    compile_max_us: AtomicU64::new(0),
+    waits: AtomicU64::new(0),
+    wait_us: AtomicU64::new(0),
+    wait_max_us: AtomicU64::new(0),
+};
+
+fn perf_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("W64_PROF").is_ok_and(|v| v != "0" && !v.is_empty()))
+}
 
 struct JitEngine {
     images: RwLock<Vec<MappedPe>>,
@@ -54,10 +80,28 @@ impl JitEngine {
             return Some(hit);
         }
 
-        let _guard = self.compile_lock.lock().unwrap();
+        let perf = perf_on();
+        // Same lock either way; the try_lock only tells a contended wait apart, so it can be timed.
+        let _guard = match self.compile_lock.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::WouldBlock) => {
+                let t0 = perf.then(Instant::now);
+                let g = self.compile_lock.lock().unwrap();
+                if let Some(t0) = t0 {
+                    let us = t0.elapsed().as_micros() as u64;
+                    PERF.waits.fetch_add(1, Ordering::Relaxed);
+                    PERF.wait_us.fetch_add(us, Ordering::Relaxed);
+                    PERF.wait_max_us.fetch_max(us, Ordering::Relaxed);
+                }
+                g
+            }
+            Err(TryLockError::Poisoned(e)) => panic!("compile_lock poisoned: {e}"),
+        };
         if let Some(hit) = self.nt_table.get_tagged(target) {
             return Some(hit);
         }
+        // Starts after the lock is held: lock wait is never part of the translation time.
+        let started = perf.then(Instant::now);
 
         let imgs = self.images.read().unwrap();
         let pe = imgs.iter().find(|p| p.contains_code(target))?;
@@ -105,6 +149,12 @@ impl JitEngine {
         let func: SeNtFn64 = unsafe { core::mem::transmute(ptr) };
         self.nt_table.insert_tagged(target, func, has_eh);
         let n = self.compiled_count.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(t0) = started {
+            let us = t0.elapsed().as_micros() as u64;
+            PERF.compiled.fetch_add(1, Ordering::Relaxed);
+            PERF.compile_us.fetch_add(us, Ordering::Relaxed);
+            PERF.compile_max_us.fetch_max(us, Ordering::Relaxed);
+        }
         if n <= 8 || (n & (n - 1)) == 0 {
             eprintln!(
                 "[jit] compiled count={n} target=0x{target:x} insns={} bytes={} eh={}",
@@ -296,6 +346,29 @@ pub unsafe extern "C" fn w64_jit_call_raw(c: *mut SeCpu, mut target: u64) -> i32
         rc = memory::invoke_jit(c, target, f2, eh2);
     }
     rc
+}
+
+/// Fills `out[6]` with { functions, translate_us, translate_max_us, lock_waits, lock_wait_us,
+/// lock_wait_max_us } since the previous call, and resets them.
+///
+/// # Safety
+/// `out` must point to six writable `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn w64_jit_perf(out: *mut u64) {
+    if out.is_null() {
+        return;
+    }
+    let fields = [
+        &PERF.compiled,
+        &PERF.compile_us,
+        &PERF.compile_max_us,
+        &PERF.waits,
+        &PERF.wait_us,
+        &PERF.wait_max_us,
+    ];
+    for (i, f) in fields.iter().enumerate() {
+        *out.add(i) = f.swap(0, Ordering::Relaxed);
+    }
 }
 
 #[no_mangle]
