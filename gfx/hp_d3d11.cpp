@@ -741,11 +741,14 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
     int st = stutter_on();
     uint64_t pt0 = st ? mono_us() : 0;
     hp_wsi_present_begin();
+    uint64_t call0 = st ? mono_us() : 0;            /* the Present call alone: no pacer, no pause wait */
     HRESULT hr;
     if (kind == NK_PRESENT1)
         hr = reinterpret_cast<HRESULT (*)(void*, UINT, UINT, const void*)>(fn)(self, sync, flags, params);
     else
         hr = reinterpret_cast<HRESULT (*)(void*, UINT, UINT)>(fn)(self, sync, flags);
+    uint64_t call_us = st ? mono_us() - call0 : 0;
+    uint64_t pacer_us = 0;
     hp_wsi_present_end();
     if (!(flags & DXGI_PRESENT_TEST)) {
 #ifdef HP_DXVK_PLUGIN
@@ -767,7 +770,9 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
             s_prev_adpf_ns = now_ns;
         }
 #endif
+        uint64_t pace0 = st ? mono_us() : 0;
         pace_frame_if_capped();
+        if (st) pacer_us = mono_us() - pace0;
     }
     uint64_t pt1 = st ? mono_us() : 0;
     static unsigned long n, bad;
@@ -789,13 +794,19 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
         if (prev_t) {
             float dt = (float)(pt1 - prev_t) / 1000.0f;
             float pr = (float)(pt1 - pt0) / 1000.0f;
+            static float calls[150], paces[150];
+            static double frame_sum, call_sum, pace_sum;
+            float call_ms = (float)call_us / 1000.0f, pace_ms = (float)pacer_us / 1000.0f;
+            calls[dti] = call_ms; paces[dti] = pace_ms;
+            frame_sum += dt; call_sum += call_ms; pace_sum += pace_ms;
             int bi = dt < 20 ? 0 : dt < 30 ? 1 : dt < 45 ? 2 : dt < 80 ? 3 : dt < 150 ? 4 : 5;
             bkt[bi]++;
             if (dt >= 55.0f) {
                 static int spk = 0;
                 if (spk++ < 200)
-                    w64_log("[spike] f%lu dt=%.1fms pres=%.1fms sync=%u | gp=%u(%.1fms) cp=%u(%.1fms) susp=%u(%.1fms)",
-                            n, dt, pr, sync, gp_n, gp_us / 1000.0, cp_n, cp_us / 1000.0, sp_n, sp_us / 1000.0);
+                    w64_log("[spike] f%lu dt=%.1fms pres=%.1fms sync=%u | gp=%u(%.1fms) cp=%u(%.1fms) susp=%u(%.1fms) | call=%.1fms pacer=%.1fms",
+                            n, dt, pr, sync, gp_n, gp_us / 1000.0, cp_n, cp_us / 1000.0, sp_n, sp_us / 1000.0,
+                            call_ms, pace_ms);
             }
             dts[dti++] = dt;
             if (dti == 150) {
@@ -803,6 +814,14 @@ extern "C" int32_t hp_native_present(int kind, void* self, uint64_t fn, uint32_t
                 w64_log("[stutter] 150f sync=%u p50=%.1f p95=%.1f p99=%.1f max=%.1f ms | <20:%u 20-30:%u 30-45:%u 45-80:%u 80-150:%u >150:%u | gp=%u(%.0fms) cp=%u(%.0fms) susp=%u(%.0fms)",
                         sync, dts[75], dts[142], dts[148], dts[149], bkt[0], bkt[1], bkt[2], bkt[3], bkt[4], bkt[5],
                         w_gp_n, w_gp_us / 1000.0, w_cp_n, w_cp_us / 1000.0, w_sp_n, w_sp_us / 1000.0);
+                std::sort(calls, calls + 150);
+                std::sort(paces, paces + 150);
+                w64_log("[present] frames=150 frame_ms_sum=%.0f call_ms_sum=%.0f pacer_ms_sum=%.0f "
+                        "call_p50=%.2f call_p95=%.2f call_p99=%.2f call_max=%.2f "
+                        "pacer_p50=%.2f pacer_p95=%.2f pacer_max=%.2f",
+                        frame_sum, call_sum, pace_sum, calls[75], calls[142], calls[148], calls[149],
+                        paces[75], paces[142], paces[149]);
+                frame_sum = call_sum = pace_sum = 0;
                 dti = 0; std::memset(bkt, 0, sizeof bkt);
                 w_gp_n = w_cp_n = w_sp_n = 0; w_gp_us = w_cp_us = w_sp_us = 0;
             }
